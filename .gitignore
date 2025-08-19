@@ -1,0 +1,64 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Editors/IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.python-version
+
+# Environments
+.env
+.env.*
+.venv/
+venv/
+env/
+
+# Packaging
+build/
+dist/
+.eggs/
+*.egg-info/
+*.egg
+pip-wheel-metadata/
+
+# Testing/coverage
+.pytest_cache/
+.coverage
+.coverage.*
+.cache/
+htmlcov/
+coverage.xml
+.hypothesis/
+.tox/
+.nox/
+
+# Type checking / linters
+.mypy_cache/
+.pytype/
+.ruff_cache/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Logs
+logs/
+*.log
+
+# Node (if present)
+node_modules/
+.npm/
+.yarn/
+.yarn-cache/
+.pnpm-store/
+
+# Misc
+Thumbs.db
