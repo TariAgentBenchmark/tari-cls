@@ -42,7 +42,7 @@ def parse_args():
         parser.add_argument('--lambda_total', type=int, default=0.01, help='energy.')
         parser.add_argument('--lambda_intra', type=int, default=-1.0, help='energy.')
         parser.add_argument('--lambda_inter', type=int, default=+1.0, help='energy.')
-        parser.add_argument("--datapath", type=str, default="/root/anaconda3/envs/hty/seed_processed/", help="")
+        parser.add_argument("--datapath", type=str, default="./seed_processed/", help="")
     elif args.dataset == 'SEED5':
         pass
     elif args.dataset == 'MPED':

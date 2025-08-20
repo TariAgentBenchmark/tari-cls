@@ -1,0 +1,17 @@
+[project]
+name = "tari-cls"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "einops>=0.8.1",
+    "matplotlib",
+    "numpy",
+    "pytorch-warmup>=0.2.0",
+    "scikit-learn>=1.7.1",
+    "scipy",
+    "seaborn",
+    "torch",
+    "torchvision",
+]
