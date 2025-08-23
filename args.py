@@ -24,7 +24,7 @@ def parse_args():
     # parser.add_argument('--lambda_energy', type=int, default=0.01, help='energy.')
 
     parser.add_argument('--dropout', type=float, default=0.4, help='Dropout rate .')
-    parser.add_argument('--leakyrelu', type=float, default=0.1, help='leaky relu.')
+    parser.add_argument('--leakyrelu', type=float, default=0.0001, help='leaky relu.')
     # pri-defined dataset
     parser.add_argument("--dataset", type=str, default="SEED4", help="dataset: SEED, SEED4, SEED5, MPED, bcic ")
     parser.add_argument("--session", type=str, default="1", help="")

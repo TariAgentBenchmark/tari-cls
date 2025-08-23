@@ -13,7 +13,7 @@ class PGCN(nn.Module):
         self.args = args
         self.nclass = args.n_class
         self.dropout_rate = args.dropout
-        self.l_relu = args.lr
+        self.l_relu = args.leakyrelu
         self.adj_eu = local_au_adj
         self.adj_geo = local_geo_adj
         self.coordinate = coor
