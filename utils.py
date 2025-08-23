@@ -62,6 +62,218 @@ class CE_Label_Smooth_Loss(nn.Module):
         return loss
 
 
+class EnhancedFocalLoss(nn.Module):
+    """
+    增强的Focal Loss，结合标签平滑和能量约束
+    主要用于处理类别不平衡问题，提高模型准确率
+    """
+    def __init__(self, classes=4, alpha=0.25, gamma=2.0, epsilon=0.1, lambda_energy=0.01):
+        super(EnhancedFocalLoss, self).__init__()
+        self.classes = classes
+        self.alpha = alpha
+        self.gamma = gamma  # Focal Loss参数，控制难易样本的权重
+        self.epsilon = epsilon  # 标签平滑参数
+        self.lambda_energy = lambda_energy
+        
+        # 如果alpha是数值，转换为tensor
+        if isinstance(alpha, (float, int)):
+            self.alpha = torch.ones(classes) * alpha
+        elif isinstance(alpha, list):
+            self.alpha = torch.tensor(alpha, dtype=torch.float32)
+        else:
+            self.alpha = alpha
+
+    def forward(self, input, target, energy=None):
+        """
+        Args:
+            input: 模型输出 [N, C]
+            target: 真实标签 [N]
+            energy: 可选的能量项
+        """
+        device = input.device
+        if hasattr(self, 'alpha'):
+            self.alpha = self.alpha.to(device)
+        
+        # 1. 标签平滑处理
+        smooth_target = self._label_smoothing(input, target)
+        
+        # 2. 计算Focal Loss
+        ce_loss = F.cross_entropy(input, target, reduction='none')
+        pt = torch.exp(-ce_loss)  # 预测概率
+        
+        # 获取对应类别的alpha权重
+        if self.alpha is not None:
+            alpha_t = self.alpha[target]
+            focal_loss = alpha_t * (1 - pt) ** self.gamma * ce_loss
+        else:
+            focal_loss = (1 - pt) ** self.gamma * ce_loss
+            
+        focal_loss = focal_loss.mean()
+        
+        # 3. 添加标签平滑项
+        log_prob = F.log_softmax(input, dim=-1)
+        smooth_loss = -(smooth_target * log_prob).sum(dim=-1).mean()
+        
+        # 4. 组合损失
+        total_loss = 0.7 * focal_loss + 0.3 * smooth_loss
+        
+        # 5. 处理能量损失项
+        if energy is not None:
+            if isinstance(energy, dict):
+                energy = sum(v.mean() for v in energy.values())
+            if not torch.is_tensor(energy):
+                energy = torch.tensor(energy, device=input.device, dtype=torch.float32)
+
+            # 能量正则化
+            energy = F.relu(energy)
+            energy = energy / (energy.detach().mean() + 1e-6)
+            energy = torch.tanh(energy) * 0.5
+            
+            total_loss = total_loss + self.lambda_energy * energy
+            
+        return total_loss
+    
+    def _label_smoothing(self, input, target):
+        """标签平滑处理"""
+        confidence = 1.0 - self.epsilon
+        smooth_target = torch.full_like(input, self.epsilon / (self.classes - 1))
+        smooth_target.scatter_(1, target.unsqueeze(1).long(), confidence)
+        return smooth_target
+
+
+class EnsembleModel(nn.Module):
+    """
+    模型集成类，训练多个PGCN模型并集成预测结果
+    """
+    def __init__(self, model_class, args, local_au_adj, local_geo_adj, coor, num_models=3):
+        super(EnsembleModel, self).__init__()
+        self.num_models = num_models
+        self.models = nn.ModuleList()
+        
+        # 创建多个具有不同初始化的模型
+        for i in range(num_models):
+            # 设置不同的随机种子以获得不同的初始化
+            torch.manual_seed(42 + i * 1000)
+            model = model_class(args, local_au_adj, local_geo_adj, coor)
+            self.models.append(model)
+        
+        # 恢复原始随机种子
+        torch.manual_seed(42)
+        
+    def forward(self, x, return_individual=False):
+        """
+        前向传播
+        Args:
+            x: 输入数据
+            return_individual: 是否返回单个模型的预测
+        """
+        outputs = []
+        lap_matrices = []
+        energies = []
+        
+        for model in self.models:
+            output, lap_matrix, energy_dict = model(x)
+            outputs.append(F.softmax(output, dim=1))  # 软投票
+            lap_matrices.append(lap_matrix)
+            energies.append(energy_dict)
+        
+        # 集成预测 - 平均软投票
+        ensemble_output = torch.stack(outputs).mean(dim=0)
+        ensemble_logits = torch.log(ensemble_output + 1e-8)  # 转换回logits
+        
+        # 返回集成结果
+        avg_lap_matrix = torch.stack(lap_matrices).mean(dim=0)
+        
+        # 合并能量字典
+        combined_energy = {}
+        for key in energies[0].keys():
+            combined_energy[key] = torch.stack([e[key] for e in energies]).mean(dim=0)
+        
+        if return_individual:
+            return ensemble_logits, avg_lap_matrix, combined_energy, outputs
+        else:
+            return ensemble_logits, avg_lap_matrix, combined_energy
+    
+    def train_individual_models(self):
+        """设置所有模型为训练模式"""
+        for model in self.models:
+            model.train()
+    
+    def eval_individual_models(self):
+        """设置所有模型为评估模式"""  
+        for model in self.models:
+            model.eval()
+
+
+class EnsembleTrainer:
+    """
+    集成训练器，管理多个模型的训练过程
+    """
+    def __init__(self, ensemble_model, args):
+        self.ensemble_model = ensemble_model
+        self.args = args
+        self.optimizers = []
+        self.schedulers = []
+        
+        # 为每个模型创建独立的优化器
+        for model in ensemble_model.models:
+            optimizer = torch.optim.Adam(
+                model.parameters(),
+                lr=args.lr,
+                weight_decay=args.weight_decay
+            )
+            self.optimizers.append(optimizer)
+            
+            # 为每个优化器创建学习率调度器
+            scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+                optimizer,
+                T_max=args.epochs,
+                eta_min=1e-6
+            )
+            self.schedulers.append(scheduler)
+    
+    def train_step(self, x, y, loss_fn):
+        """
+        训练步骤 - 同时训练所有模型
+        """
+        total_loss = 0
+        individual_losses = []
+        
+        for i, (model, optimizer) in enumerate(zip(self.ensemble_model.models, self.optimizers)):
+            optimizer.zero_grad()
+            
+            # 前向传播
+            output, _, energy_dict = model(x)
+            
+            # 计算损失
+            if hasattr(loss_fn, 'forward') and 'energy' in loss_fn.forward.__code__.co_varnames:
+                loss = loss_fn(output, y, energy=energy_dict)
+            else:
+                loss = loss_fn(output, y)
+            
+            # 反向传播
+            loss.backward()
+            
+            # 梯度裁剪
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            
+            optimizer.step()
+            
+            individual_losses.append(loss.item())
+            total_loss += loss.item()
+        
+        return total_loss / len(self.ensemble_model.models), individual_losses
+    
+    def step_schedulers(self):
+        """更新所有学习率调度器"""
+        for scheduler in self.schedulers:
+            scheduler.step()
+    
+    def get_learning_rates(self):
+        """获取所有模型当前的学习率"""
+        return [optimizer.param_groups[0]['lr'] for optimizer in self.optimizers]
+
+
 def set_logging_config(logdir):
     """
     logging configuration

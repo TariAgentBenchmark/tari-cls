@@ -24,13 +24,20 @@ def parse_args():
     # parser.add_argument('--lambda_energy', type=int, default=0.01, help='energy.')
 
     parser.add_argument('--dropout', type=float, default=0.4, help='Dropout rate .')
-    parser.add_argument('--leakyrelu', type=float, default=0.1, help='leaky relu.')
+    parser.add_argument('--leakyrelu', type=float, default=0.0001, help='leaky relu.')
     # pri-defined dataset
     parser.add_argument("--dataset", type=str, default="SEED4", help="dataset: SEED, SEED4, SEED5, MPED, bcic ")
     parser.add_argument("--session", type=str, default="1", help="")
     parser.add_argument("--mode", type=str, default="dependent", help="dependent, independent or transfer")
     parser.add_argument("--checkpoint", type=str, default=None, help="store current subject's checkpoint")
     parser.add_argument("--module", type=str, default="", help="Store which modules are used in this run")
+    
+    # 新增的增强选项
+    parser.add_argument("--use_focal_loss", action='store_true', default=False, help="Use enhanced focal loss instead of standard CE loss")
+    parser.add_argument("--use_ensemble", action='store_true', default=False, help="Use ensemble of multiple models")
+    parser.add_argument("--num_models", type=int, default=3, help="Number of models in ensemble")
+    parser.add_argument("--focal_alpha", type=float, default=0.25, help="Alpha parameter for focal loss")
+    parser.add_argument("--focal_gamma", type=float, default=2.0, help="Gamma parameter for focal loss")
     # 定义数据集相关的部分参数
     args = parser.parse_args()
     if args.dataset == 'SEED':

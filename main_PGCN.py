@@ -23,7 +23,7 @@ import pytorch_warmup as warmup
 from args import *
 from model_PGCN import PGCN
 from dataloader import load_data_de, load_data_inde
-from utils import CE_Label_Smooth_Loss, set_logging_config, save_checkpoint
+from utils import CE_Label_Smooth_Loss, EnhancedFocalLoss, EnsembleModel, EnsembleTrainer, set_logging_config, save_checkpoint
 from node_location import convert_dis_m, get_ini_dis_m, return_coordinates
 from node_location import convert_dis_m, get_ini_dis_m, return_coordinates
 from node_location import convert_dis_m1, get_ini_dis_m1, return_coordinates1
@@ -72,43 +72,68 @@ class Trainer(object):
         #####################################################################################
         # 2.define model
         #####################################################################################
-        model = PGCN(self.args, adj_matrix, adj_matrix1, coordinate_matrix)
+        
+        # 根据参数选择使用单个模型还是集成模型
+        if self.args.use_ensemble:
+            logger.info(f"Using ensemble of {self.args.num_models} models")
+            model = EnsembleModel(PGCN, self.args, adj_matrix, adj_matrix1, coordinate_matrix, num_models=self.args.num_models)
+            ensemble_trainer = EnsembleTrainer(model, self.args)
+            model = model.to(self.args.device)
+            optimizer = None  # 集成模型使用自己的优化器管理
+        else:
+            logger.info("Using single PGCN model")
+            model = PGCN(self.args, adj_matrix, adj_matrix1, coordinate_matrix)
 
-        # 模型参数分组
-        lap_params, local_params, weight_params = [], [], []
-        for pname, p in model.named_parameters():
-            if str(pname) == "adj":
-                lap_params += [p]
-            elif "local" in str(pname):
-                local_params += [p]
-            else:
-                weight_params += [p]
+            # 模型参数分组（仅对单个模型）
+            lap_params, local_params, weight_params = [], [], []
+            for pname, p in model.named_parameters():
+                if str(pname) == "adj":
+                    lap_params += [p]
+                elif "local" in str(pname):
+                    local_params += [p]
+                else:
+                    weight_params += [p]
 
-        # 使用AdamW优化器
-        optimizer = optim.AdamW([
-            {'params': lap_params, 'lr': self.args.beta},
-            {'params': local_params, 'lr': self.args.lr},
-            {'params': weight_params, 'lr': self.args.lr},
-        ], betas=(0.9, 0.999), weight_decay=self.args.weight_decay)
+            # 使用AdamW优化器
+            optimizer = optim.AdamW([
+                {'params': lap_params, 'lr': self.args.beta},
+                {'params': local_params, 'lr': self.args.lr},
+                {'params': weight_params, 'lr': self.args.lr},
+            ], betas=(0.9, 0.999), weight_decay=self.args.weight_decay)
+            
+            model = model.to(self.args.device)
 
-        # 标签平滑损失
-        _loss = CE_Label_Smooth_Loss(classes=self.args.n_class, epsilon=self.args.epsilon).to(self.args.device)
-        model = model.to(self.args.device)
+        # 根据参数选择损失函数
+        if self.args.use_focal_loss:
+            logger.info("Using Enhanced Focal Loss")
+            _loss = EnhancedFocalLoss(
+                classes=self.args.n_class, 
+                alpha=self.args.focal_alpha, 
+                gamma=self.args.focal_gamma, 
+                epsilon=0.1, 
+                lambda_energy=self.args.lambda_total
+            ).to(self.args.device)
+        else:
+            logger.info("Using standard Label Smooth Loss")
+            _loss = CE_Label_Smooth_Loss(classes=self.args.n_class, epsilon=self.args.epsilon).to(self.args.device)
 
         #############################################################################
         # 3.start train
         #############################################################################
         train_epoch = self.args.epochs
 
-        # 学习率调度器：余弦退火
-        lr_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-            optimizer,
-            T_max=train_epoch,
-            eta_min=1e-6
-        )
-
-        warmup_scheduler = warmup.UntunedLinearWarmup(optimizer)
-        warmup_scheduler.last_step = -1
+        # 学习率调度器：余弦退火（仅对单个模型）
+        if not self.args.use_ensemble:
+            lr_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+                optimizer,
+                T_max=train_epoch,
+                eta_min=1e-6
+            )
+            warmup_scheduler = warmup.UntunedLinearWarmup(optimizer)
+            warmup_scheduler.last_step = -1
+        else:
+            lr_scheduler = None
+            warmup_scheduler = None
 
         best_val_acc = 0
 
@@ -124,32 +149,57 @@ class Trainer(object):
             ###################
             # 训练阶段
             ###################
-            model.train()
-            for i, (x, y) in enumerate(train_loader):
-                x, y = x.to(self.args.device), y.to(device=self.args.device, dtype=torch.int64)
-                if np.random.rand() > 0.5:
-                    nse = torch.randn_like(x) * 0.005
-                    x = x + nse
+            if self.args.use_ensemble:
+                # 集成模型训练
+                model.train_individual_models()
+                for i, (x, y) in enumerate(train_loader):
+                    x, y = x.to(self.args.device), y.to(device=self.args.device, dtype=torch.int64)
+                    if np.random.rand() > 0.5:
+                        nse = torch.randn_like(x) * 0.005
+                        x = x + nse
 
-                optimizer.zero_grad()
+                    # 使用集成训练器
+                    avg_loss, individual_losses = ensemble_trainer.train_step(x, y, _loss)
+                    
+                    # 计算集成预测准确率
+                    output, _, _ = model(x)
+                    preds = torch.argmax(output, dim=1)
+                    train_acc += torch.sum(preds == y).item()
+                    train_loss += avg_loss * y.size(0)
+            else:
+                # 单个模型训练
+                model.train()
+                for i, (x, y) in enumerate(train_loader):
+                    x, y = x.to(self.args.device), y.to(device=self.args.device, dtype=torch.int64)
+                    if np.random.rand() > 0.5:
+                        nse = torch.randn_like(x) * 0.005
+                        x = x + nse
 
-                output, lap_1, _ = model(x)
-                loss = _loss(output, y)
-                loss.backward()
+                    optimizer.zero_grad()
 
-                # 梯度裁剪
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                    output, lap_1, energy_dict = model(x)
+                    
+                    # 根据损失函数类型传递参数
+                    if self.args.use_focal_loss:
+                        loss = _loss(output, y, energy=energy_dict)
+                    else:
+                        loss = _loss(output, y)
+                    
+                    loss.backward()
 
-                optimizer.step()
+                    # 梯度裁剪
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
 
-                if i < len(train_loader) - 1:
-                    with warmup_scheduler.dampening():
-                        pass
+                    optimizer.step()
 
-                # 计算准确率
-                preds = torch.argmax(output, dim=1)
-                train_acc += torch.sum(preds == y).item()
-                train_loss += loss.item() * y.size(0)
+                    if i < len(train_loader) - 1 and warmup_scheduler is not None:
+                        with warmup_scheduler.dampening():
+                            pass
+
+                    # 计算准确率
+                    preds = torch.argmax(output, dim=1)
+                    train_acc += torch.sum(preds == y).item()
+                    train_loss += loss.item() * y.size(0)
 
             # 计算平均训练损失和准确率
             train_acc = train_acc / len(train_set)
@@ -158,24 +208,52 @@ class Trainer(object):
             ###################
             # 验证阶段
             ###################
-            model.eval()
-            with torch.no_grad():
-                for j, (a, b) in enumerate(val_loader):
-                    a, b = a.to(self.args.device), b.to(device=self.args.device, dtype=torch.int64)
-                    output, lap, fused_feature = model(a)
+            if self.args.use_ensemble:
+                # 集成模型验证
+                model.eval_individual_models()
+                with torch.no_grad():
+                    for j, (a, b) in enumerate(val_loader):
+                        a, b = a.to(self.args.device), b.to(device=self.args.device, dtype=torch.int64)
+                        output, lap, energy_dict = model(a)
 
-                    batch_loss = _loss(output, b)
-                    val_loss += batch_loss.item() * b.size(0)
+                        # 计算损失
+                        if self.args.use_focal_loss:
+                            batch_loss = _loss(output, b, energy=energy_dict)
+                        else:
+                            batch_loss = _loss(output, b)
+                        
+                        val_loss += batch_loss.item() * b.size(0)
 
-                    preds = torch.argmax(output, dim=1)
-                    val_acc += torch.sum(preds == b).item()
+                        preds = torch.argmax(output, dim=1)
+                        val_acc += torch.sum(preds == b).item()
+            else:
+                # 单个模型验证
+                model.eval()
+                with torch.no_grad():
+                    for j, (a, b) in enumerate(val_loader):
+                        a, b = a.to(self.args.device), b.to(device=self.args.device, dtype=torch.int64)
+                        output, lap, energy_dict = model(a)
+
+                        # 根据损失函数类型传递参数
+                        if self.args.use_focal_loss:
+                            batch_loss = _loss(output, b, energy=energy_dict)
+                        else:
+                            batch_loss = _loss(output, b)
+                        
+                        val_loss += batch_loss.item() * b.size(0)
+
+                        preds = torch.argmax(output, dim=1)
+                        val_acc += torch.sum(preds == b).item()
 
             val_acc = val_acc / len(val_set)
             val_loss = val_loss / len(val_set)
 
             # 更新学习率
-            with warmup_scheduler.dampening():
-                lr_scheduler.step()
+            if not self.args.use_ensemble:
+                with warmup_scheduler.dampening():
+                    lr_scheduler.step()
+            else:
+                ensemble_trainer.step_schedulers()
 
             # 检查是否是最佳模型
             is_best_acc = 0
@@ -187,14 +265,34 @@ class Trainer(object):
 
 
             if epoch % 5 == 0:
-                logger.info("val acc and loss on epoch_{} are: {} and {}".format(epoch, val_acc, val_loss))
+                if self.args.use_ensemble:
+                    # 显示集成模型的学习率信息
+                    lr_info = f"Learning rates: {ensemble_trainer.get_learning_rates()}"
+                    logger.info("val acc and loss on epoch_{} are: {} and {} ({})".format(epoch, val_acc, val_loss, lr_info))
+                else:
+                    logger.info("val acc and loss on epoch_{} are: {} and {}".format(epoch, val_acc, val_loss))
 
-            save_checkpoint({
-                'iteration': epoch,
-                'enc_module_state_dict': model.state_dict(),
-                'test_acc': val_acc,
-                'optimizer': optimizer.state_dict(),
-            }, is_best_acc, self.args.log_dir, self.subject_name)
+            # 保存模型检查点
+            if self.args.use_ensemble:
+                # 集成模型保存
+                optimizer_states = [opt.state_dict() for opt in ensemble_trainer.optimizers]
+                save_checkpoint({
+                    'iteration': epoch,
+                    'enc_module_state_dict': model.state_dict(),
+                    'test_acc': val_acc,
+                    'optimizers': optimizer_states,
+                    'use_ensemble': True,
+                    'num_models': self.args.num_models
+                }, is_best_acc, self.args.log_dir, self.subject_name)
+            else:
+                # 单个模型保存
+                save_checkpoint({
+                    'iteration': epoch,
+                    'enc_module_state_dict': model.state_dict(),
+                    'test_acc': val_acc,
+                    'optimizer': optimizer.state_dict(),
+                    'use_ensemble': False
+                }, is_best_acc, self.args.log_dir, self.subject_name)
 
             
 
